@@ -364,3 +364,171 @@ class TestGaussianHMMWithTiedCovars(GaussianHMMTestMixin):
 
 class TestGaussianHMMWithFullCovars(GaussianHMMTestMixin):
     covariance_type = 'full'
+
+
+COVARIANCE_TYPES = ("spherical", "diag", "full", "tied")
+
+
+def _make_observations(prng, n_components=2, n_features=2, n_per=200):
+    """Observations whose fluctuations are of order one."""
+    parts = []
+    for k in range(n_components):
+        center = 6.0 * k - 3.0
+        parts.append(prng.normal(center, 1.0, (n_per, n_features)))
+    return np.vstack(parts)
+
+
+def _sorted_covars(model):
+    """Compressed covars ordered by the fitted means (handles label
+    switches between independent fits)."""
+    order = np.argsort(model.means_.sum(axis=1))
+    return np.asarray(model._covars_)[order]
+
+
+@pytest.mark.parametrize("covariance_type", COVARIANCE_TYPES)
+@pytest.mark.parametrize("n_iter", [1, 10])
+@pytest.mark.parametrize("implementation", ["scaling", "log"])
+def test_fit_invariant_to_large_translation(
+        covariance_type, n_iter, implementation):
+    # Translating every observation by a constant must not change the
+    # estimated covariances or the log-likelihood: only the means are
+    # translated.  Previously the covariance M-step suffered from
+    # catastrophic cancellation (E[X**2] - E[X]**2 with |X| ~ 1e8),
+    # yielding biased or even negative variances.
+    prng = np.random.RandomState(42)
+    X = _make_observations(prng)
+    lengths = [200, 200]
+    shift = 1e8
+    X_shifted = X + shift
+
+    common = dict(n_components=2, covariance_type=covariance_type,
+                  n_iter=n_iter, tol=-np.inf, random_state=0,
+                  implementation=implementation)
+    model = hmm.GaussianHMM(**common).fit(X, lengths)
+    shifted_model = hmm.GaussianHMM(**common).fit(X_shifted, lengths)
+
+    # Covariances: relative difference below 1e-6.
+    covars = _sorted_covars(model)
+    shifted_covars = _sorted_covars(shifted_model)
+    rel_covar = (np.abs(shifted_covars - covars).max()
+                 / np.abs(covars).max())
+    assert rel_covar < 1e-6
+
+    # Log-likelihood of each model on its own (translated) data.
+    log_prob = model.score(X, lengths)
+    shifted_log_prob = shifted_model.score(X_shifted, lengths)
+    assert abs(shifted_log_prob - log_prob) / abs(log_prob) < 1e-6
+
+    # Means translated back into the original frame.
+    order = np.argsort(model.means_.sum(axis=1))
+    shifted_order = np.argsort(shifted_model.means_.sum(axis=1))
+    means_back = shifted_model.means_[shifted_order] - shift
+    assert np.abs(means_back - model.means_[order]).max() < 1e-6
+
+    # Covariances stay positive (semi-)definite.
+    if covariance_type in ("tied", "full"):
+        assert (np.linalg.eigvalsh(shifted_model.covars_) > 0).all()
+    else:
+        assert (shifted_model._covars_ > 0).all()
+
+
+@pytest.mark.parametrize("covariance_type", COVARIANCE_TYPES)
+@pytest.mark.parametrize("n_iter", [1, 10])
+def test_fit_untranslated_data_unchanged(covariance_type, n_iter):
+    # Data that is already well centered takes the original code path,
+    # so the fix must not change historical results at all.
+    prng = np.random.RandomState(42)
+    X = _make_observations(prng)
+    lengths = [200, 200]
+
+    class _NoCentering(hmm.GaussianHMM):
+        def _compute_fit_offset(self, X):
+            return np.zeros(X.shape[1])
+
+    common = dict(n_components=2, covariance_type=covariance_type,
+                  n_iter=n_iter, tol=-np.inf, random_state=0)
+    reference = _NoCentering(**common).fit(X, lengths)
+    model = hmm.GaussianHMM(**common).fit(X, lengths)
+
+    assert np.allclose(model._covars_, reference._covars_, rtol=0, atol=0)
+    assert np.allclose(model.means_, reference.means_, rtol=0, atol=0)
+    assert model.score(X, lengths) == reference.score(X, lengths)
+    # The internal offset must not leak onto the fitted model.
+    assert not hasattr(model, "_fit_offset")
+
+
+@pytest.mark.parametrize("covariance_type", COVARIANCE_TYPES)
+def test_fit_translated_multi_sequence(covariance_type):
+    # Several short sequences translated together must fit just as
+    # well as the untranslated data.
+    prng = np.random.RandomState(7)
+    X = _make_observations(prng, n_components=2, n_features=3, n_per=150)
+    lengths = [100, 100, 100]
+    shift = 1e8
+    X_shifted = X + shift
+
+    common = dict(n_components=2, covariance_type=covariance_type,
+                  n_iter=5, tol=-np.inf, random_state=3)
+    model = hmm.GaussianHMM(**common).fit(X, lengths)
+    shifted_model = hmm.GaussianHMM(**common).fit(X_shifted, lengths)
+
+    covars = _sorted_covars(model)
+    shifted_covars = _sorted_covars(shifted_model)
+    assert (np.abs(shifted_covars - covars).max()
+            / np.abs(covars).max() < 1e-6)
+    assert np.isfinite(shifted_model.score(X_shifted, lengths))
+    if covariance_type in ("full", "tied"):
+        assert (np.linalg.eigvalsh(shifted_model.covars_) > 0).all()
+    else:
+        assert (shifted_model._covars_ > 0).all()
+
+
+def test_fit_offset_constant_feature():
+    # A feature with zero variance but a large absolute value must
+    # still be centered; otherwise its mean term dominates the
+    # covariance arithmetic.
+    prng = np.random.RandomState(0)
+    X = prng.normal(0, 1, (100, 2))
+    X[:, 1] = 5e7  # constant feature far from the origin
+
+    model = hmm.GaussianHMM(n_components=2, n_iter=3, random_state=0)
+    offset = model._compute_fit_offset(X)
+    assert offset[0] == 0.0
+    assert offset[1] == 5e7
+
+    # The fit itself must stay finite and keep the feature degenerate
+    # rather than emitting NaN or negative variances.
+    with np.errstate(invalid="ignore"):
+        model.fit(X)
+    assert np.isfinite(model.means_).all()
+    assert np.isfinite(model.score(X))
+
+
+def test_fit_translation_with_user_means_and_priors():
+    # User-provided initial means and a mean prior are expressed in
+    # the original coordinate frame and must be translated internally.
+    prng = np.random.RandomState(42)
+    X = _make_observations(prng)
+    lengths = [200, 200]
+    shift = 1e8
+
+    def build(offset):
+        model = hmm.GaussianHMM(
+            n_components=2, covariance_type="diag", n_iter=5,
+            tol=-np.inf, random_state=1, init_params="stc",
+            means_prior=np.zeros(2) + offset, means_weight=2.0)
+        model.means_ = np.array([[0.0, 0.0], [3.0, 3.0]]) + offset
+        return model
+
+    model = build(0.0)
+    shifted_model = build(shift)
+    model.fit(X, lengths)
+    shifted_model.fit(X + shift, lengths)
+
+    order = np.argsort(model.means_.sum(axis=1))
+    shifted_order = np.argsort(shifted_model.means_.sum(axis=1))
+    means_back = shifted_model.means_[shifted_order] - shift
+    assert np.abs(means_back - model.means_[order]).max() < 1e-6
+    assert (np.abs(shifted_model._covars_[shifted_order]
+                   - model._covars_[order]).max()
+            / np.abs(model._covars_).max() < 1e-6)

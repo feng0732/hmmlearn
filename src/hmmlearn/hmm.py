@@ -291,6 +291,65 @@ class GaussianHMM(_emissions.BaseGaussianHMM, BaseHMM):
         self.covars_prior = covars_prior
         self.covars_weight = covars_weight
 
+    #: Threshold (in units of the data scale) above which the data is
+    #: considered badly centered and is re-centered internally during
+    #: ``fit``.  Below it the arithmetic keeps its original order of
+    #: magnitude, so historical results are reproduced bit for bit.
+    _CENTERING_SCALE_RATIO = 1e3
+
+    def _compute_fit_offset(self, X):
+        """Per-feature shift used to center the data internally during fit.
+
+        The covariance M-step subtracts two quantities of order
+        ``|X|**2`` (e.g. ``E[X**2] - E[X]**2``).  When the data is far
+        from the origin relative to its spread, catastrophic
+        cancellation in these differences corrupts the covariance,
+        producing grossly biased variances or even negative values.
+        Fitting in coordinates centered on the data removes this
+        dependence on the absolute coordinate origin; the estimated
+        means are shifted back afterwards, and covariances and the
+        log-likelihood are translation-invariant.
+
+        A zero offset keeps the original code path for data that is
+        already well centered, so fits on such data give results
+        identical to the uncentered implementation.
+        """
+        center = X.mean(axis=0)
+        scale = X.std(axis=0)
+        # The cancellation in the covariance M-step is harmful once the
+        # mean magnitude dominates the feature spread.  Features with no
+        # variation carry no covariance information, so their mean
+        # magnitude alone decides whether to center (a unit reference
+        # scale); identically zero data yields a zero offset.
+        reference_scale = np.where(scale > 0, scale, 1.0)
+        needs_centering = (
+            np.abs(center)
+            > self._CENTERING_SCALE_RATIO * reference_scale)
+        return np.where(needs_centering, center, 0.0)
+
+    def fit(self, X, lengths=None):
+        X = np.asarray(X)
+        offset = self._compute_fit_offset(X)
+        if not np.any(offset):
+            # Data is already well centered: keep the original code
+            # path and its exact arithmetic.
+            self._fit_offset = np.zeros(X.shape[1])
+            try:
+                return super().fit(X, lengths)
+            finally:
+                del self._fit_offset
+
+        self._fit_offset = offset
+        try:
+            super().fit(X - offset, lengths)
+            # Covariances and the log-likelihood are translation
+            # invariant; only the means need to be mapped back into
+            # the original coordinate frame.
+            self.means_ = np.asarray(self.means_) + offset
+        finally:
+            del self._fit_offset
+        return self
+
     @property
     def covars_(self):
         """Return covars as a full matrix."""
@@ -307,12 +366,21 @@ class GaussianHMM(_emissions.BaseGaussianHMM, BaseHMM):
     def _init(self, X, lengths=None):
         super()._init(X, lengths)
 
+        # When fitting in centered coordinates, user-provided initial
+        # means live in the original frame and must be shifted along
+        # with the data.  KMeans below instead sees the centered X and
+        # produces means directly in the centered frame.
+        offset = getattr(self, "_fit_offset", None)
+
         if self._needs_init("m", "means_"):
             kmeans = cluster.KMeans(n_clusters=self.n_components,
                                     random_state=self.random_state,
                                     n_init=10)  # sklearn <1.4 backcompat.
             kmeans.fit(X)
             self.means_ = kmeans.cluster_centers_
+        elif offset is not None and np.any(offset):
+            self.means_ = np.asarray(self.means_, dtype=float) - offset
+
         if self._needs_init("c", "covars_"):
             cv = np.cov(X.T) + self.min_covar * np.eye(X.shape[1])
             if not cv.shape:
@@ -342,6 +410,14 @@ class GaussianHMM(_emissions.BaseGaussianHMM, BaseHMM):
 
         means_prior = self.means_prior
         means_weight = self.means_weight
+
+        # In centered fits the sufficient statistics and means live in
+        # shifted coordinates; translate the prior into the same frame
+        # so that the MAP estimate remains the one of the original
+        # problem (up to the shift).
+        offset = getattr(self, "_fit_offset", None)
+        if offset is not None and np.any(offset):
+            means_prior = np.asarray(means_prior, dtype=float) - offset
 
         # TODO: find a proper reference for estimates for different
         #       covariance models.

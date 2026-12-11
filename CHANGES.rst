@@ -3,6 +3,20 @@ hmmlearn Changelog
 
 Here you can see the full list of changes between each hmmlearn release.
 
+Version 0.3.4 (unreleased)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Fix numerical instability of :class:`hmmlearn.hmm.GaussianHMM` when
+  the observations are far from the origin relative to their spread.
+  The covariance M-step subtracted quantities of order ``|X|**2``, so
+  a mere translation of the data (e.g. an offset of ``1e8`` on
+  unit-scale fluctuations) caused catastrophic cancellation, producing
+  biased or even negative variances.  Training is now performed in
+  coordinates centered on the data; the estimated means are shifted
+  back afterwards, and covariances and the log-likelihood are
+  translation-invariant for all four covariance types, including
+  fits on multiple sequences.
+
 Version 0.3.3
 ~~~~~~~~~~~~~
 
