@@ -3,6 +3,15 @@ hmmlearn Changelog
 
 Here you can see the full list of changes between each hmmlearn release.
 
+Unreleased
+~~~~~~~~~~
+
+- Batch the forward-backward, Viterbi, and sufficient-statistics
+  computations across sequences: ``fit``, ``score``, ``score_samples``,
+  and ``decode`` now make a single native call for all sequences instead
+  of one call per sequence.  Training on many short sequences is over an
+  order of magnitude faster, with numerically identical results.
+
 Version 0.3.3
 ~~~~~~~~~~~~~
 

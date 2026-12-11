@@ -256,43 +256,41 @@ class _AbstractHMM(BaseEstimator):
         *compute_posteriors* is True (otherwise, an empty array is returned
         for the latter).
         """
-        log_prob = 0
-        sub_posteriors = [np.empty((0, self.n_components))]
-        for sub_X in _utils.split_X_lengths(X, lengths):
-            log_frameprob = self._compute_log_likelihood(sub_X)
-            log_probij, fwdlattice = _hmmc.forward_log(
-                self.startprob_, self.transmat_, log_frameprob)
-            log_prob += log_probij
-            if compute_posteriors:
-                bwdlattice = _hmmc.backward_log(
-                    self.startprob_, self.transmat_, log_frameprob)
-                sub_posteriors.append(
-                    self._compute_posteriors_log(fwdlattice, bwdlattice))
-        return log_prob, np.concatenate(sub_posteriors)
+        log_frameprob = self._compute_log_likelihood(X)
+        lengths = _utils.check_lengths(X, lengths)
+        log_prob, fwdlattice = _hmmc.forward_log_batch(
+            self.startprob_, self.transmat_, log_frameprob, lengths)
+        if compute_posteriors:
+            bwdlattice = _hmmc.backward_log_batch(
+                self.startprob_, self.transmat_, log_frameprob, lengths)
+            posteriors = self._compute_posteriors_log(fwdlattice, bwdlattice)
+        else:
+            posteriors = np.empty((0, self.n_components))
+        return log_prob, posteriors
 
     def _score_scaling(self, X, lengths=None, *, compute_posteriors):
-        log_prob = 0
-        sub_posteriors = [np.empty((0, self.n_components))]
-        for sub_X in _utils.split_X_lengths(X, lengths):
-            frameprob = self._compute_likelihood(sub_X)
-            log_probij, fwdlattice, scaling_factors = _hmmc.forward_scaling(
-                self.startprob_, self.transmat_, frameprob)
-            log_prob += log_probij
-            if compute_posteriors:
-                bwdlattice = _hmmc.backward_scaling(
-                    self.startprob_, self.transmat_,
-                    frameprob, scaling_factors)
-                sub_posteriors.append(
-                    self._compute_posteriors_scaling(fwdlattice, bwdlattice))
+        frameprob = self._compute_likelihood(X)
+        lengths = _utils.check_lengths(X, lengths)
+        log_prob, fwdlattice, scaling_factors = _hmmc.forward_scaling_batch(
+            self.startprob_, self.transmat_, frameprob, lengths)
+        if compute_posteriors:
+            bwdlattice = _hmmc.backward_scaling_batch(
+                self.startprob_, self.transmat_, frameprob, scaling_factors,
+                lengths)
+            posteriors = self._compute_posteriors_scaling(
+                fwdlattice, bwdlattice)
+        else:
+            posteriors = np.empty((0, self.n_components))
+        return log_prob, posteriors
 
-        return log_prob, np.concatenate(sub_posteriors)
-
-    def _decode_viterbi(self, X):
+    def _decode_viterbi(self, X, lengths=None):
         log_frameprob = self._compute_log_likelihood(X)
-        return _hmmc.viterbi(self.startprob_, self.transmat_, log_frameprob)
+        lengths = _utils.check_lengths(X, lengths)
+        return _hmmc.viterbi_batch(
+            self.startprob_, self.transmat_, log_frameprob, lengths)
 
-    def _decode_map(self, X):
-        _, posteriors = self.score_samples(X)
+    def _decode_map(self, X, lengths=None):
+        _, posteriors = self._score(X, lengths, compute_posteriors=True)
         log_prob = np.max(posteriors, axis=1).sum()
         state_sequence = np.argmax(posteriors, axis=1)
         return log_prob, state_sequence
@@ -345,15 +343,7 @@ class _AbstractHMM(BaseEstimator):
         }[algorithm]
 
         X = check_array(X)
-        log_prob = 0
-        sub_state_sequences = []
-        for sub_X in _utils.split_X_lengths(X, lengths):
-            # XXX decoder works on a single sample at a time!
-            sub_log_prob, sub_state_sequence = decoder(sub_X)
-            log_prob += sub_log_prob
-            sub_state_sequences.append(sub_state_sequence)
-
-        return log_prob, np.concatenate(sub_state_sequences)
+        return decoder(X, lengths)
 
     def predict(self, X, lengths=None):
         """
@@ -668,7 +658,8 @@ class _AbstractHMM(BaseEstimator):
         return stats
 
     def _accumulate_sufficient_statistics(
-            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice):
+            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            *, lengths=None):
         """
         Update sufficient statistics from a given sample.
 
@@ -679,7 +670,8 @@ class _AbstractHMM(BaseEstimator):
             :meth:`~.BaseHMM._initialize_sufficient_statistics`.
 
         X : array, shape (n_samples, n_features)
-            Sample sequence.
+            Sample sequence.  May contain multiple concatenated
+            sequences; see ``lengths``.
 
         lattice : array, shape (n_samples, n_components)
             Probabilities OR Log Probabilities of each sample
@@ -692,6 +684,10 @@ class _AbstractHMM(BaseEstimator):
 
         fwdlattice, bwdlattice : array, shape (n_samples, n_components)
             forward and backward probabilities.
+
+        lengths : array-like of integers, shape (n_sequences, ), optional
+            Lengths of the individual sequences concatenated in ``X``.
+            Defaults to a single sequence spanning all of ``X``.
         """
 
         impl = {
@@ -700,46 +696,53 @@ class _AbstractHMM(BaseEstimator):
         }[self.implementation]
 
         return impl(stats=stats, X=X, lattice=lattice, posteriors=posteriors,
-                    fwdlattice=fwdlattice, bwdlattice=bwdlattice)
+                    fwdlattice=fwdlattice, bwdlattice=bwdlattice,
+                    lengths=lengths)
+
+    @staticmethod
+    def _sequence_start_indices(lengths):
+        """Indices of the first sample of each sequence."""
+        return np.cumsum(lengths) - lengths
 
     def _accumulate_sufficient_statistics_scaling(
-            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice):
+            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            *, lengths=None):
         """
         Implementation of `_accumulate_sufficient_statistics`
-        for ``implementation = "log"``.
+        for ``implementation = "scaling"``.
         """
-        stats['nobs'] += 1
+        if lengths is None:
+            lengths = np.asarray([len(X)])
+        stats['nobs'] += len(lengths)
         if 's' in self.params:
-            stats['start'] += posteriors[0]
+            stats['start'] += posteriors[
+                self._sequence_start_indices(lengths)].sum(axis=0)
         if 't' in self.params:
-            n_samples, n_components = lattice.shape
-            # when the sample is of length 1, it contains no transitions
-            # so there is no reason to update our trans. matrix estimate
-            if n_samples <= 1:
-                return
-            xi_sum = _hmmc.compute_scaling_xi_sum(
-                fwdlattice, self.transmat_, bwdlattice, lattice)
-            stats['trans'] += xi_sum
+            # sequences of length 1 contain no transitions, so there is
+            # no reason to update our trans. matrix estimate for them
+            # (the native code skips them).
+            stats['trans'] += _hmmc.compute_scaling_xi_sum_batch(
+                fwdlattice, self.transmat_, bwdlattice, lattice, lengths)
 
     def _accumulate_sufficient_statistics_log(
-            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice):
+            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            *, lengths=None):
         """
         Implementation of `_accumulate_sufficient_statistics`
         for ``implementation = "log"``.
         """
-        stats['nobs'] += 1
+        if lengths is None:
+            lengths = np.asarray([len(X)])
+        stats['nobs'] += len(lengths)
         if 's' in self.params:
-            stats['start'] += posteriors[0]
+            stats['start'] += posteriors[
+                self._sequence_start_indices(lengths)].sum(axis=0)
         if 't' in self.params:
-            n_samples, n_components = lattice.shape
-            # when the sample is of length 1, it contains no transitions
-            # so there is no reason to update our trans. matrix estimate
-            if n_samples <= 1:
-                return
-            log_xi_sum = _hmmc.compute_log_xi_sum(
-                fwdlattice, self.transmat_, bwdlattice, lattice)
-            with np.errstate(under="ignore"):
-                stats['trans'] += np.exp(log_xi_sum)
+            # sequences of length 1 contain no transitions, so there is
+            # no reason to update our trans. matrix estimate for them
+            # (the native code skips them).
+            stats['trans'] += _hmmc.compute_log_xi_sum_batch(
+                fwdlattice, self.transmat_, bwdlattice, lattice, lengths)
 
     def _do_mstep(self, stats):
         """
@@ -759,16 +762,19 @@ class _AbstractHMM(BaseEstimator):
 
         stats = self._initialize_sufficient_statistics()
         self._estep_begin()
-        curr_logprob = 0
-        for sub_X in _utils.split_X_lengths(X, lengths):
-            lattice, logprob, posteriors, fwdlattice, bwdlattice = impl(sub_X)
-            # Derived HMM classes will implement the following method to
-            # update their probability distributions, so keep
-            # a single call to this method for simplicity.
-            self._accumulate_sufficient_statistics(
-                stats, sub_X, lattice, posteriors, fwdlattice,
-                bwdlattice)
-            curr_logprob += logprob
+        # The forward-backward passes and the accumulation of the
+        # sufficient statistics are performed on all sequences at once:
+        # the native code iterates over the concatenated sequences
+        # internally, which avoids one Python -> C++ round-trip (and the
+        # associated temporary arrays) per sequence.
+        lattice, curr_logprob, posteriors, fwdlattice, bwdlattice = \
+            impl(X, lengths)
+        # Derived HMM classes will implement the following method to
+        # update their probability distributions, so keep
+        # a single call to this method for simplicity.
+        self._accumulate_sufficient_statistics(
+            stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            lengths=lengths)
         return stats, curr_logprob
 
     def _estep_begin(self):
@@ -870,21 +876,24 @@ class BaseHMM(_AbstractHMM):
         eigvec = np.real_if_close(eigvecs[:, np.argmax(eigvals)])
         return eigvec / eigvec.sum()
 
-    def _fit_scaling(self, X):
+    def _fit_scaling(self, X, lengths=None):
         frameprob = self._compute_likelihood(X)
-        log_prob, fwdlattice, scaling_factors = _hmmc.forward_scaling(
-            self.startprob_, self.transmat_, frameprob)
-        bwdlattice = _hmmc.backward_scaling(
-            self.startprob_, self.transmat_, frameprob, scaling_factors)
+        lengths = _utils.check_lengths(X, lengths)
+        log_prob, fwdlattice, scaling_factors = _hmmc.forward_scaling_batch(
+            self.startprob_, self.transmat_, frameprob, lengths)
+        bwdlattice = _hmmc.backward_scaling_batch(
+            self.startprob_, self.transmat_, frameprob, scaling_factors,
+            lengths)
         posteriors = self._compute_posteriors_scaling(fwdlattice, bwdlattice)
         return frameprob, log_prob, posteriors, fwdlattice, bwdlattice
 
-    def _fit_log(self, X):
+    def _fit_log(self, X, lengths=None):
         log_frameprob = self._compute_log_likelihood(X)
-        log_prob, fwdlattice = _hmmc.forward_log(
-            self.startprob_, self.transmat_, log_frameprob)
-        bwdlattice = _hmmc.backward_log(
-            self.startprob_, self.transmat_, log_frameprob)
+        lengths = _utils.check_lengths(X, lengths)
+        log_prob, fwdlattice = _hmmc.forward_log_batch(
+            self.startprob_, self.transmat_, log_frameprob, lengths)
+        bwdlattice = _hmmc.backward_log_batch(
+            self.startprob_, self.transmat_, log_frameprob, lengths)
         posteriors = self._compute_posteriors_log(fwdlattice, bwdlattice)
         return log_frameprob, log_prob, posteriors, fwdlattice, bwdlattice
 
@@ -1098,23 +1107,28 @@ class VariationalBaseHMM(_AbstractHMM):
 
     # For Variational Inference, we compute the forward/backward algorithm
     # using subnormalized probabilities.
-    def _fit_scaling(self, X):
+    def _fit_scaling(self, X, lengths=None):
         frameprob = self._compute_subnorm_likelihood(X)
-        logprob, fwdlattice, scaling_factors = _hmmc.forward_scaling(
-            self.startprob_subnorm_, self.transmat_subnorm_, frameprob)
+        lengths = _utils.check_lengths(X, lengths)
+        logprob, fwdlattice, scaling_factors = _hmmc.forward_scaling_batch(
+            self.startprob_subnorm_, self.transmat_subnorm_, frameprob,
+            lengths)
 
-        bwdlattice = _hmmc.backward_scaling(
+        bwdlattice = _hmmc.backward_scaling_batch(
             self.startprob_subnorm_, self.transmat_subnorm_,
-            frameprob, scaling_factors)
+            frameprob, scaling_factors, lengths)
         posteriors = self._compute_posteriors_scaling(fwdlattice, bwdlattice)
         return frameprob, logprob, posteriors, fwdlattice, bwdlattice
 
-    def _fit_log(self, X):
+    def _fit_log(self, X, lengths=None):
         framelogprob = self._compute_subnorm_log_likelihood(X)
-        logprob, fwdlattice = _hmmc.forward_log(
-            self.startprob_subnorm_, self.transmat_subnorm_, framelogprob)
-        bwdlattice = _hmmc.backward_log(
-            self.startprob_subnorm_, self.transmat_subnorm_, framelogprob)
+        lengths = _utils.check_lengths(X, lengths)
+        logprob, fwdlattice = _hmmc.forward_log_batch(
+            self.startprob_subnorm_, self.transmat_subnorm_, framelogprob,
+            lengths)
+        bwdlattice = _hmmc.backward_log_batch(
+            self.startprob_subnorm_, self.transmat_subnorm_, framelogprob,
+            lengths)
         posteriors = self._compute_posteriors_log(fwdlattice, bwdlattice)
         return framelogprob, logprob, posteriors, fwdlattice, bwdlattice
 
@@ -1162,47 +1176,46 @@ class VariationalBaseHMM(_AbstractHMM):
             raise NotImplementedError("Must be overridden in subclass")
 
     def _accumulate_sufficient_statistics_scaling(
-            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice):
+            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            *, lengths=None):
         """
         Implementation of `_accumulate_sufficient_statistics`
-        for ``implementation = "log"``.
+        for ``implementation = "scaling"``.
         """
-        stats['nobs'] += 1
+        if lengths is None:
+            lengths = np.asarray([len(X)])
+        stats['nobs'] += len(lengths)
         if 's' in self.params:
-            stats['start'] += posteriors[0]
+            stats['start'] += posteriors[
+                self._sequence_start_indices(lengths)].sum(axis=0)
         if 't' in self.params:
-            n_samples, n_components = lattice.shape
-            # when the sample is of length 1, it contains no transitions
-            # so there is no reason to update our trans. matrix estimate
-            if n_samples <= 1:
-                return
-
-            xi_sum = _hmmc.compute_scaling_xi_sum(fwdlattice,
-                                                  self.transmat_subnorm_,
-                                                  bwdlattice, lattice)
-            stats['trans'] += xi_sum
+            # sequences of length 1 contain no transitions, so there is
+            # no reason to update our trans. matrix estimate for them
+            # (the native code skips them).
+            stats['trans'] += _hmmc.compute_scaling_xi_sum_batch(
+                fwdlattice, self.transmat_subnorm_, bwdlattice, lattice,
+                lengths)
 
     def _accumulate_sufficient_statistics_log(
-            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice):
+            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            *, lengths=None):
         """
         Implementation of `_accumulate_sufficient_statistics`
         for ``implementation = "log"``.
         """
-        stats['nobs'] += 1
+        if lengths is None:
+            lengths = np.asarray([len(X)])
+        stats['nobs'] += len(lengths)
         if 's' in self.params:
-            stats['start'] += posteriors[0]
+            stats['start'] += posteriors[
+                self._sequence_start_indices(lengths)].sum(axis=0)
         if 't' in self.params:
-            n_samples, n_components = lattice.shape
-            # when the sample is of length 1, it contains no transitions
-            # so there is no reason to update our trans. matrix estimate
-            if n_samples <= 1:
-                return
-
-            log_xi_sum = _hmmc.compute_log_xi_sum(
-                fwdlattice, self.transmat_subnorm_, bwdlattice,
-                lattice)
-            with np.errstate(under="ignore"):
-                stats['trans'] += np.exp(log_xi_sum)
+            # sequences of length 1 contain no transitions, so there is
+            # no reason to update our trans. matrix estimate for them
+            # (the native code skips them).
+            stats['trans'] += _hmmc.compute_log_xi_sum_batch(
+                fwdlattice, self.transmat_subnorm_, bwdlattice, lattice,
+                lengths)
 
     def _estep_begin(self):
         """

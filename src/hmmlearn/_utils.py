@@ -26,6 +26,24 @@ def split_X_lengths(X, lengths):
         return np.split(X, cs)[:-1]
 
 
+def check_lengths(X, lengths):
+    """
+    Validate ``lengths`` against ``X`` and return it as an array.
+
+    Returns ``[len(X)]`` when ``lengths`` is None.  This is the batched
+    counterpart of :func:`split_X_lengths`: the native code consumes the
+    concatenated samples and the lengths directly, without splitting.
+    """
+    if lengths is None:
+        return np.asarray([len(X)])
+    lengths = np.asarray(lengths)
+    n_samples = len(X)
+    if lengths.sum() != n_samples:
+        raise ValueError(
+            f"lengths array {lengths} doesn't sum to {n_samples} samples")
+    return lengths
+
+
 # Copied from scikit-learn 0.19.
 def _validate_covars(covars, covariance_type, n_components):
     """Do basic checks on matrix covariance sizes and values."""

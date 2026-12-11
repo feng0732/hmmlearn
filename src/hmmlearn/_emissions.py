@@ -89,12 +89,14 @@ class BaseCategoricalHMM(_AbstractHMM):
         return stats
 
     def _accumulate_sufficient_statistics(
-            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice):
+            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            *, lengths=None):
         super()._accumulate_sufficient_statistics(stats=stats, X=X,
                                                   lattice=lattice,
                                                   posteriors=posteriors,
                                                   fwdlattice=fwdlattice,
-                                                  bwdlattice=bwdlattice)
+                                                  bwdlattice=bwdlattice,
+                                                  lengths=lengths)
 
         if 'e' in self.params:
             if X.shape[1] != 1:
@@ -141,12 +143,14 @@ class BaseGaussianHMM(_AbstractHMM):
         return stats
 
     def _accumulate_sufficient_statistics(
-            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice):
+            self, stats, X, lattice, posteriors, fwdlattice, bwdlattice,
+            *, lengths=None):
         super()._accumulate_sufficient_statistics(stats=stats, X=X,
                                                   lattice=lattice,
                                                   posteriors=posteriors,
                                                   fwdlattice=fwdlattice,
-                                                  bwdlattice=bwdlattice)
+                                                  bwdlattice=bwdlattice,
+                                                  lengths=lengths)
 
         if self._needs_sufficient_statistics_for_mean():
             stats['post'] += posteriors.sum(axis=0)
@@ -231,18 +235,19 @@ class BaseGMMHMM(BaseHMM):
             stats['c_n'] = np.zeros_like(self.covars_)
 
         # These statistics are stored in arrays and updated in-place.
-        # We accumulate chunks of data for multiple sequences (aka
-        # multiple frames) during fitting. The fit(X, lengths) method
-        # in the BaseHMM class will call
-        # _accumulate_sufficient_statistics once per sequence in the
-        # training samples. Data from all sequences needs to be
-        # accumulated and fed into _do_mstep.
+        # We accumulate data for multiple sequences (aka multiple frames)
+        # during fitting. The fit(X, lengths) method in the BaseHMM class
+        # will call _accumulate_sufficient_statistics once per E-step,
+        # with all sequences concatenated. Data from all sequences needs
+        # to be accumulated and fed into _do_mstep.
         return stats
 
     def _accumulate_sufficient_statistics(self, stats, X, lattice,
-                                          post_comp, fwdlattice, bwdlattice):
+                                          post_comp, fwdlattice, bwdlattice,
+                                          *, lengths=None):
         super()._accumulate_sufficient_statistics(
-            stats, X, lattice, post_comp, fwdlattice, bwdlattice
+            stats, X, lattice, post_comp, fwdlattice, bwdlattice,
+            lengths=lengths
         )
 
         n_samples, _ = X.shape
@@ -354,9 +359,11 @@ class BaseMultinomialHMM(BaseHMM):
         return stats
 
     def _accumulate_sufficient_statistics(self, stats, X, framelogprob,
-                                          posteriors, fwdlattice, bwdlattice):
+                                          posteriors, fwdlattice, bwdlattice,
+                                          *, lengths=None):
         super()._accumulate_sufficient_statistics(
-            stats, X, framelogprob, posteriors, fwdlattice, bwdlattice)
+            stats, X, framelogprob, posteriors, fwdlattice, bwdlattice,
+            lengths=lengths)
         if 'e' in self.params:
             stats['obs'] += posteriors.T @ X
 
@@ -399,9 +406,11 @@ class BasePoissonHMM(BaseHMM):
         return stats
 
     def _accumulate_sufficient_statistics(self, stats, obs, lattice,
-                                          posteriors, fwdlattice, bwdlattice):
+                                          posteriors, fwdlattice, bwdlattice,
+                                          *, lengths=None):
         super()._accumulate_sufficient_statistics(
-            stats, obs, lattice, posteriors, fwdlattice, bwdlattice)
+            stats, obs, lattice, posteriors, fwdlattice, bwdlattice,
+            lengths=lengths)
         if 'l' in self.params:
             stats['post'] += posteriors.sum(axis=0)
             stats['obs'] += posteriors.T @ obs
